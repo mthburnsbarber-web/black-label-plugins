@@ -553,8 +553,10 @@ async function perform(input) {
 
 // Idle workers. An agent that stops sending commands used to leave animated or polling pages
 // burning a CPU core for hours (one worker per open session). After BL_BROWSER_IDLE_FREEZE_SECONDS
-// (default 120) without a command every Chromium page is frozen: it keeps its DOM, scroll position
-// and connections, but runs no script or timer. The next command thaws it before running.
+// (default 120) without a command every Chromium page is paused: script execution is halted through
+// the page's own DevTools session and its animations stop, while the DOM, scroll position and
+// connections stay. (Page.setWebLifecycleState frozen and CPU throttling were measured and do not
+// stop a busy script.) The next command resumes the page before running.
 // After BL_BROWSER_IDLE_EXIT_SECONDS (default 1800) the worker saves cookies and receipts and exits;
 // the server starts a fresh one on the next command. 0 disables either step. A person's handoff
 // window is never frozen or closed.
@@ -576,9 +578,12 @@ async function freezeIdlePages() {
     if (page.isClosed() || idle.frozen.has(page)) continue;
     try {
       const cdp = await chrome.context.newCDPSession(page);
-      await cdp.send('Page.setWebLifecycleState', {state: 'frozen'});
       idle.frozen.set(page, cdp);
-    } catch { /* A page that cannot be frozen keeps running; nothing else changes. */ }
+      await cdp.send('Animation.enable');
+      await cdp.send('Animation.setPlaybackRate', {playbackRate: 0});
+      await cdp.send('Debugger.enable');
+      await cdp.send('Debugger.pause');
+    } catch { /* A page that cannot be paused keeps running; thaw still resumes what was paused. */ }
   }
 }
 
@@ -586,7 +591,12 @@ async function thawPages() {
   const frozen = [...idle.frozen];
   idle.frozen.clear();
   await Promise.allSettled(frozen.map(async ([page, cdp]) => {
-    if (!page.isClosed()) await cdp.send('Page.setWebLifecycleState', {state: 'active'});
+    if (!page.isClosed()) {
+      await cdp.send('Debugger.resume').catch(() => {});
+      await cdp.send('Debugger.disable').catch(() => {});
+      await cdp.send('Animation.setPlaybackRate', {playbackRate: 1}).catch(() => {});
+      await cdp.send('Animation.disable').catch(() => {});
+    }
     await cdp.detach();
   }));
 }

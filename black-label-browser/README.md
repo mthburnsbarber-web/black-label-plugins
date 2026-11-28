@@ -72,9 +72,11 @@ single-writer lease, so a session that reopens one continues here, and a launch 
 
 ## Idle browsers
 
-A worker with no command for 2 minutes freezes its Chromium pages (`Page.setWebLifecycleState`):
-the page keeps its DOM and connections but runs no script or timer, and the next command
-thaws it first. After 30 minutes without a command the worker saves cookies and receipts
+A worker with no command for 2 minutes pauses its Chromium pages through their own DevTools
+session (`Debugger.pause`, animations at playback rate 0): the page keeps its DOM, scroll position
+and connections but runs no script, and the next command resumes it first. Measured on a page
+spinning a busy loop: 4.45 CPU seconds per 5 seconds before, 0.00 while paused.
+(`Page.setWebLifecycleState` frozen and CPU throttling do not stop such a page.) After 30 minutes without a command the worker saves cookies and receipts
 and exits; the next command starts a fresh engine and its result carries `idle_restarted`.
 Open pages are not restored. `BL_BROWSER_IDLE_FREEZE_SECONDS` and
 `BL_BROWSER_IDLE_EXIT_SECONDS` change the limits (`0` disables). Owner handoff windows
