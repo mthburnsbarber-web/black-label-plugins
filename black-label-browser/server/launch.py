@@ -228,7 +228,7 @@ def probe(host, digest):
                ' && test -f .blacklabel/isolated-browser/runtime.json'
                ' && echo BL_RUNTIME; if test -f ' + code + '/.complete; then touch ' + code + '/.complete; echo BL_CODE; fi;'
                ' echo "BL_HOME=$HOME"')
-    for attempt in (1, 2):
+    for attempt in (1, 2, 3):
         started = time.monotonic()
         try:
             # stdin must not be inherited: ssh would forward (consume) the host's first MCP request.
@@ -242,8 +242,8 @@ def probe(host, digest):
                 return None, 'host has no browser runtime'
             return {'home': home, 'code': 'BL_CODE' in lines}, ''
         # A fast refusal is usually sshd's startup limit while many sessions open at once.
-        if attempt == 1 and time.monotonic() - started < 1.5:
-            time.sleep(0.3 + (os.getpid() % 7) / 10)
+        if attempt < 3 and time.monotonic() - started < 1.5:
+            time.sleep(0.3 + (os.getpid() % 7) / 10 * attempt)
             continue
         return None, 'host unreachable (ssh exit ' + str(result.returncode) + ')'
     return None, 'host unreachable'
