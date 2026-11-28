@@ -9,14 +9,17 @@
     "check": "wrangler deploy --dry-run"
   },
   "dependencies": {
-    "@modelcontextprotocol/server": "2.0.0",
+    "@modelcontextprotocol/server": "2.3.0",
     "agents": "0.24.0",
-    "zod": "4.6.5"
+    "zod": "4.6.6"
   },
   "devDependencies": {
     "wrangler": "4.143.0"
   },
   "overrides": {
-    "undici": "7.30.0"
+    "undici": "7.30.1",
+    "@modelcontextprotocol/sdk": "1.32.0",
+    "@modelcontextprotocol/server": "$@modelcontextprotocol/server",
+    "@modelcontextprotocol/client": "2.3.0"
   }
 }
