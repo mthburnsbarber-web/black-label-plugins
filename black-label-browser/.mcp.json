@@ -3,7 +3,8 @@
     "black-label-browser": {
       "command": "/usr/bin/python3",
       "args": [
-        "${CLAUDE_PLUGIN_ROOT}/server/server.py"
+        "-B",
+        "${CLAUDE_PLUGIN_ROOT}/server/launch.py"
       ]
     }
   }

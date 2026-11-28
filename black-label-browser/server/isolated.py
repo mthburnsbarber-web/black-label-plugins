@@ -21,6 +21,7 @@ _profile_lock = None
 _reconcile_required = False
 _binding = None
 _lease = None
+IDLE_EXIT_CODE = 75
 
 
 def runtime():
@@ -120,6 +121,9 @@ def call(command, args):
         read_only = command in ('snapshot', 'status', 'screenshot', 'auth', 'receipt', 'find', 'capture', 'settle') or command in ('tabs', 'checkpoint') and args.get('action', 'list') == 'list'
         if _reconcile_required and not read_only:
             raise ValueError('ISOLATED_RECONCILIATION_REQUIRED: read a fresh snapshot before another mutation')
+        # A worker that exited on its own after a long idle period (headless.mjs IDLE_EXIT_CODE)
+        # kept its cookies and receipts; only its open pages are gone. Say so on the next result.
+        idle_closed = _process is not None and _process.poll() == IDLE_EXIT_CODE
         if _process is None or _process.poll() is not None:
             config = runtime()
             env = os.environ.copy()
@@ -173,4 +177,7 @@ def call(command, args):
             _reconcile_required = False
         if command == 'click_verify' and response['result'].get('receipt', {}).get('state') in ('started', 'unconfirmed'):
             _reconcile_required = True
+        if idle_closed and isinstance(response['result'], dict):
+            return {**response['result'], 'idle_restarted': True,
+                    'idle_note': 'The hidden browser had been idle and was closed; cookies and receipts were kept, open pages were not. Open the page again before acting.'}
         return response['result']

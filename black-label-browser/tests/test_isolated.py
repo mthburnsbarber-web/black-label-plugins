@@ -1,6 +1,7 @@
 import io
 import json
 from pathlib import Path
+import re
 import sys
 import unittest
 from unittest.mock import patch, Mock
@@ -87,10 +88,12 @@ class IsolationTests(unittest.TestCase):
             self.assertNotIn(symbol,worker)
         self.assertIn('headless: true',worker)
         self.assertNotIn('remote-debugging-port',worker)
+        self.assertIsNone(re.search(r"channel\s*[:=]\s*['\"]chrome['\"]",worker))
 
     def test_installer_preserves_other_browser_runtimes(self):
         source=(Path(__file__).resolve().parents[1]/'install.py').read_text()
         self.assertIn("'PLAYWRIGHT_SKIP_BROWSER_GC':'1'",source)
+        self.assertIn("'chromium'",source)
 
 
 if __name__=='__main__':unittest.main()
