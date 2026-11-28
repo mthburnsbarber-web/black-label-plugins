@@ -62,7 +62,8 @@ or the connection drops, the session runs on this Mac. `BL_BROWSER_LOCAL=1` forc
 Paths keep meaning paths on this Mac. `browser_capture` writes the PNG at the requested
 path here (hash checked), `browser_choose_file` sends the file to the host first (100 MB
 limit), and downloads are copied to `~/.blacklabel/isolated-browser/remote-downloads/`.
-These stay on this Mac: `browser_text_code` (it reads this Mac's Messages), `browser_session`,
+`safari` requests run here until the host also has a verified WebKit engine
+(`~/.blacklabel/remote-browser/runtime/WEBKIT_READY`). These stay on this Mac: `browser_text_code` (it reads this Mac's Messages), `browser_session`,
 and every saved account or named profile. Their sign-in stores live here behind a
 single-writer lease, so a session that reopens one continues here, and a launch with
 `BL_BROWSER_SESSION_REF` or `BL_BROWSER_PROFILE` starts here. `browser_status` reports

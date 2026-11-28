@@ -144,7 +144,8 @@ def remote_shim():
                 stream.write(base64.b64decode(params['data']))
             return {'path': str(path)}
         if method == 'bl-remote/info':
-            return {'host': os.uname().nodename, 'home': str(home), 'pid': os.getpid(), 'server_pid': child.pid}
+            return {'host': os.uname().nodename, 'home': str(home), 'pid': os.getpid(), 'server_pid': child.pid,
+                    'webkit': (base / 'runtime/WEBKIT_READY').is_file()}
         raise ValueError('REMOTE_METHOD_UNKNOWN')
 
     try:
@@ -456,6 +457,8 @@ class Relay:
         name = params.get('name')
         args = params.get('arguments') if isinstance(params.get('arguments'), dict) else {}
         backend = self.backend_for(name)
+        if backend is self.remote and args.get('browser') == 'safari' and not self.remote_info.get('webkit'):
+            backend = self.local_backend()  # The host has no verified WebKit engine yet.
         remote = backend is self.remote
         if name == 'browser_session' and self.active == 'remote' and args.get('action') == 'current':
             backend, remote = self.remote, True
