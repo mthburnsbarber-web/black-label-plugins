@@ -7,6 +7,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,11 @@ FAKE_SSH = textwrap.dedent('''\
     env = {{**os.environ, 'HOME': home}}
     for name in ('FAKE_REMOTE_HOME', 'BL_BROWSER_REMOTE_HOST', 'BL_BROWSER_REMOTE_SSH'):
         env.pop(name, None)
+    if 'BL_HOME' in sys.argv[-1]:
+        # Like a real ssh client, the probe forwards whatever stdin it was given.
+        import select
+        if select.select([0], [], [], 1)[0]:
+            os.read(0, 65536)
     os.chdir(home)
     os.execve('/bin/sh', ['/bin/sh', '-c', sys.argv[-1]], env)
 ''')
@@ -38,6 +44,8 @@ class Session:
         self.sequence += 1
         self.proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': self.sequence, 'method': method, 'params': params or {}}) + '\n')
         self.proc.stdin.flush()
+        if not select.select([self.proc.stdout], [], [], 20)[0]:
+            raise AssertionError('no response to ' + method)
         response = json.loads(self.proc.stdout.readline())
         assert response['id'] == self.sequence, response
         return response

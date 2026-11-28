@@ -231,7 +231,8 @@ def probe(host, digest):
     for attempt in (1, 2):
         started = time.monotonic()
         try:
-            result = subprocess.run(ssh_argv(host, command), capture_output=True, text=True, timeout=8)
+            # stdin must not be inherited: ssh would forward (consume) the host's first MCP request.
+            result = subprocess.run(ssh_argv(host, command), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
         except (OSError, subprocess.TimeoutExpired):
             return None, 'probe timed out'
         if result.returncode == 0:
@@ -254,7 +255,8 @@ def push_code(host, digest, files):
     command = ('set -e; d=' + code + '; t="$d.tmp.$$"; rm -rf "$t"; mkdir -p "$t"; tar -C "$t" -xf -; '
                'touch "$t/.complete"; if test -e "$d"; then rm -rf "$t"; else mv "$t" "$d"; fi')
     archive = subprocess.run(['/usr/bin/tar', '-C', str(SERVER_DIR.parent), '-cf', '-']
-                             + ['server/' + path.name for path in files], capture_output=True, check=True).stdout
+                             + ['server/' + path.name for path in files], stdin=subprocess.DEVNULL,
+                             capture_output=True, check=True).stdout
     result = subprocess.run(ssh_argv(host, command, 5), input=archive, capture_output=True, timeout=60)
     return result.returncode == 0
 
