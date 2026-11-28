@@ -9,7 +9,8 @@ and clipboard are never automation targets.
 
 No extension, owner debugging toggle, remote debugging TCP port, Accessibility,
 Screen Recording or Apple Events is required. Engine control uses private pipes.
-`chrome` runs headless Chromium through the installed Chrome engine; `safari`
+`chrome` runs Playwright's own headless Chromium, never the installed Google Chrome
+app (launching it would re-register Chrome with Launch Services); `safari`
 runs headless WebKit. This is a separate agent profile: existing personal-browser
 cookies, passwords and sessions are not copied. A requested sign-in must use the
 agent browser and the normal provider authentication flow.
@@ -20,8 +21,8 @@ the foreground application and displayed windows stay unchanged during actions.
 
 ## Install
 
-macOS 13 or later, Python 3.9+, Apple's Command Line Tools, Node.js, Playwright and
-Chrome are required. The installer finds a bundled Codex runtime when present.
+macOS 13 or later, Python 3.9+, Apple's Command Line Tools, Node.js and Playwright
+are required; the installer adds Playwright's Chromium. The installer finds a bundled Codex runtime when present.
 `BL_BROWSER_NODE` and `BL_BROWSER_PLAYWRIGHT` select an existing runtime. Otherwise:
 
 ```sh
@@ -37,6 +38,46 @@ Profiles are separate per chat when the host supplies `CODEX_THREAD_ID`; otherwi
 per MCP connection. `BL_BROWSER_SESSION` explicitly selects a stable agent profile.
 The compatibility helper remains at `~/Applications/Black Label Browser Bridge.app`.
 It forwards to the hidden engine and has no desktop input or capture code.
+
+## Run the browser on another Mac
+
+The MCP entry point is `server/launch.py`. With nothing configured it runs the server on
+this Mac, exactly as before, and never opens an SSH connection. To keep every headless
+browser on an always-on Mac instead, name that host:
+
+```sh
+echo '{"host": "my-mac-mini"}' > ~/.blacklabel/isolated-browser/remote.json
+```
+
+The host must accept key-based SSH from this Mac (`ssh -o BatchMode=yes my-mac-mini true`)
+and hold the same Node runtime and Playwright browsers: `~/.blacklabel/remote-browser/runtime/node/bin/node`,
+its `node_modules/playwright`, the `ms-playwright` browser folders, and
+`~/.blacklabel/isolated-browser/runtime.json` pointing at them, and an empty
+`~/.blacklabel/remote-browser/runtime/READY` written once a headless launch there works. Each launch checks the host
+(3 second connect timeout), copies this exact `server/` tree there once under its content
+hash, and relays the MCP connection over SSH. If the host is unreachable, has no runtime,
+or the connection drops, the session runs on this Mac. `BL_BROWSER_LOCAL=1` forces local;
+`BL_BROWSER_REMOTE_HOST` overrides the file (`off` disables it).
+
+Paths keep meaning paths on this Mac. `browser_capture` writes the PNG at the requested
+path here (hash checked), `browser_choose_file` sends the file to the host first (100 MB
+limit), and downloads are copied to `~/.blacklabel/isolated-browser/remote-downloads/`.
+These stay on this Mac: `browser_text_code` (it reads this Mac's Messages), `browser_session`,
+and every saved account or named profile. Their sign-in stores live here behind a
+single-writer lease, so a session that reopens one continues here, and a launch with
+`BL_BROWSER_SESSION_REF` or `BL_BROWSER_PROFILE` starts here. `browser_status` reports
+`executor` and `executor_host`. Routing decisions are logged to
+`~/.blacklabel/isolated-browser/launch.log` (no arguments or page content).
+
+## Idle browsers
+
+A worker with no command for 2 minutes freezes its Chromium pages (`Page.setWebLifecycleState`):
+the page keeps its DOM and connections but runs no script or timer, and the next command
+thaws it first. After 30 minutes without a command the worker saves cookies and receipts
+and exits; the next command starts a fresh engine and its result carries `idle_restarted`.
+Open pages are not restored. `BL_BROWSER_IDLE_FREEZE_SECONDS` and
+`BL_BROWSER_IDLE_EXIT_SECONDS` change the limits (`0` disables). Owner handoff windows
+are never frozen or closed.
 
 ## Use
 

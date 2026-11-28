@@ -35,11 +35,11 @@ runtime = {'node':str(Path(node).resolve()),'playwright':playwright,'worker':str
 temporary = state/'runtime.json.new'
 temporary.write_text(json.dumps(runtime,indent=2)+'\n'); temporary.chmod(0o600)
 os.replace(temporary,state/'runtime.json')
-if args.with_webkit:
-    package = Path(playwright)
-    cli = package/'cli.js' if package.is_dir() else package.parent/'cli.js'
-    subprocess.run([node,str(cli),'install','webkit'],check=True,
-                   env={**os.environ,'PLAYWRIGHT_SKIP_BROWSER_GC':'1'})
+package = Path(playwright)
+cli = package/'cli.js' if package.is_dir() else package.parent/'cli.js'
+browsers = ['chromium'] + (['webkit'] if args.with_webkit else [])
+subprocess.run([node,str(cli),'install',*browsers],check=True,
+               env={**os.environ,'PLAYWRIGHT_SKIP_BROWSER_GC':'1'})
 
 app = Path.home()/'Applications/Black Label Browser Bridge.app'
 source = root/'native/BrowserBridge.swift'

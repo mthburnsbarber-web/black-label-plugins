@@ -1,6 +1,6 @@
 # Black Label Plugins
 
-Three business-use plugins for Codex and Claude Code. Browser 1.2.0; Presence 1.0.1; Business Site Audit 1.1.2.
+Three business-use plugins for Codex and Claude Code. Browser 1.3.0; Presence 1.0.1; Business Site Audit 1.1.2.
 
 - **Black Label Browser:** run browser tasks in a separate headless Chromium or WebKit profile with its own virtual mouse and keyboard. It never touches your screen, pointer, keyboard or personal browser. No extension, Accessibility, Screen Recording or Apple Events.
 - **Black Label Presence:** coordinate an owner-authorized presence campaign, inspect real content and media, prevent duplicate submissions, and record observed receipts. The executing agent performs browser actions.

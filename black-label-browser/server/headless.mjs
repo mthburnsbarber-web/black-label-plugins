@@ -109,7 +109,10 @@ async function stateFor(browser = 'chrome') {
   const options = {headless: true, viewport: {width: 1440, height: 1000},
     acceptDownloads: true, timeout: 25000};
   if (handoff && !handoffCheck) options.headless = false;
-  if (browser === 'chrome') options.channel = 'chrome';
+  // Never use the system Chrome channel: launching /Applications/Google Chrome.app on macOS
+  // registers com.google.Chrome in LaunchServices and hijacks external links (ChatGPT, etc.).
+  // Playwright's isolated Chromium uses chrome-headless-shell (no .app/LaunchServices entry)
+  // when headless and Google Chrome for Testing (com.google.chrome.for.testing) for handoff.
   let context;
   try { context = await engine.launchPersistentContext(directory, options); }
   catch { failure('ISOLATED_ENGINE_UNAVAILABLE: run install.py to verify the private engine; desktop fallback is disabled'); }
@@ -548,9 +551,73 @@ async function perform(input) {
   } finally { await invalidate(state); }
 }
 
+// Idle workers. An agent that stops sending commands used to leave animated or polling pages
+// burning a CPU core for hours (one worker per open session). After BL_BROWSER_IDLE_FREEZE_SECONDS
+// (default 120) without a command every Chromium page is frozen: it keeps its DOM, scroll position
+// and connections, but runs no script or timer. The next command thaws it before running.
+// After BL_BROWSER_IDLE_EXIT_SECONDS (default 1800) the worker saves cookies and receipts and exits;
+// the server starts a fresh one on the next command. 0 disables either step. A person's handoff
+// window is never frozen or closed.
+const idleSeconds = (name, fallback) => {
+  const value = Number(process.env[name] ?? fallback);
+  return (Number.isFinite(value) && value >= 0 ? value : fallback) * 1000;
+};
+const IDLE_FREEZE_MS = idleSeconds('BL_BROWSER_IDLE_FREEZE_SECONDS', 120);
+const IDLE_EXIT_MS = idleSeconds('BL_BROWSER_IDLE_EXIT_SECONDS', 1800);
+const IDLE_EXIT_CODE = 75;
+const idle = {last: Date.now(), busy: false, exiting: false, frozen: new Map(), task: Promise.resolve()};
+
+async function freezeIdlePages() {
+  if (idle.busy || idle.exiting) return;
+  const chrome = states.get('chrome');
+  if (!chrome) return;
+  for (const page of chrome.pages.keys()) {
+    if (idle.busy) return;
+    if (page.isClosed() || idle.frozen.has(page)) continue;
+    try {
+      const cdp = await chrome.context.newCDPSession(page);
+      await cdp.send('Page.setWebLifecycleState', {state: 'frozen'});
+      idle.frozen.set(page, cdp);
+    } catch { /* A page that cannot be frozen keeps running; nothing else changes. */ }
+  }
+}
+
+async function thawPages() {
+  const frozen = [...idle.frozen];
+  idle.frozen.clear();
+  await Promise.allSettled(frozen.map(async ([page, cdp]) => {
+    if (!page.isClosed()) await cdp.send('Page.setWebLifecycleState', {state: 'active'});
+    await cdp.detach();
+  }));
+}
+
+async function idleExit() {
+  if (idle.busy || idle.exiting) return;
+  idle.exiting = true;
+  setTimeout(() => process.exit(IDLE_EXIT_CODE), 8000);
+  await thawPages();
+  for (const state of states.values()) {
+    try { await saveSessionCookies(state); await saveExecutionState(state); }
+    catch { /* Receipts were already written after the last command. */ }
+    finally { await state.context.close().catch(() => {}); }
+  }
+  process.exit(IDLE_EXIT_CODE);
+}
+
+if (!handoff) setInterval(() => {
+  if (idle.busy || idle.exiting) return;
+  const quiet = Date.now() - idle.last;
+  if (IDLE_EXIT_MS && quiet >= IDLE_EXIT_MS) idle.task = idle.task.then(idleExit, idleExit);
+  else if (IDLE_FREEZE_MS && quiet >= IDLE_FREEZE_MS) idle.task = idle.task.then(freezeIdlePages, freezeIdlePages);
+}, Math.max(1000, Math.min(15000, IDLE_FREEZE_MS || 15000, IDLE_EXIT_MS || 15000))).unref();
+
 const lines = createInterface({input:process.stdin,crlfDelay:Infinity});
 for await (const line of lines) {
   if (!line.trim()) continue;
+  idle.busy = true;
+  await idle.task.catch(() => {});
+  if (idle.exiting) break; // The engine is closing; the server sees the exit and reports it.
+  await thawPages();
   let response;
   try {
     if (line.length>2_000_000) failure('INVALID_REQUEST: request exceeds 2MB');
@@ -567,7 +634,10 @@ for await (const line of lines) {
   try { for (const state of states.values()) await saveExecutionState(state); }
   catch { response = {ok:false,error:'ISOLATED_EXECUTION_STATE_WRITE_FAILED: preserve and inspect action receipts before another mutation'}; }
   process.stdout.write(JSON.stringify(response)+'\n');
+  idle.last = Date.now();
+  idle.busy = false;
 }
+if (idle.exiting) await new Promise(() => {}); // idleExit ends the process.
 // Stdin closed: nobody can reach this worker again, so it must end. A stuck page or engine close
 // cannot keep the store's lease alive. The engine's pipe closes with this process.
 setTimeout(() => process.exit(0), 8000).unref();
