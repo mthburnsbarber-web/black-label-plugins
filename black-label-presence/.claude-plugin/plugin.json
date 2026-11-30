@@ -1,6 +1,6 @@
 {
   "name": "black-label-presence",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Durable social and presence workflows: retain scope, review real media, prevent duplicate submissions and record observed results.",
   "author": {
     "name": "Black Label"

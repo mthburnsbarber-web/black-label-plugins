@@ -8,19 +8,19 @@
       "name": "black-label-browser",
       "source": "./black-label-browser",
       "description": "Hidden browser automation",
-      "version": "1.3.0"
+      "version": "1.3.1"
     },
     {
       "name": "black-label-presence",
       "source": "./black-label-presence",
       "description": "All-site presence execution",
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     {
       "name": "business-site-audit",
       "source": "./business-site-audit",
       "description": "Source-linked technical audit for your business website",
-      "version": "1.1.2"
+      "version": "1.1.3"
     }
   ],
   "description": "Tools that help owners complete work in their own businesses."
