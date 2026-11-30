@@ -45,6 +45,14 @@ def norm(value):
     return re.sub(r'\W+', ' ', value.casefold()).strip()
 
 
+BY_ID = {
+    'runs': 'SELECT * FROM runs WHERE id=?',
+    'tasks': 'SELECT * FROM tasks WHERE id=?',
+    'content': 'SELECT * FROM content WHERE id=?',
+    'publications': 'SELECT * FROM publications WHERE id=?',
+}
+
+
 class Presence:
     def __init__(self, state=None, registry=None):
         self.state = Path(state or os.environ.get('BL_PRESENCE_STATE', DEFAULT_STATE))
@@ -82,8 +90,7 @@ class Presence:
         self.db.execute('INSERT INTO events(run_id,event,payload,created) VALUES(?,?,?,?)', (run, event, json.dumps(payload), time.time()))
 
     def row(self, table, ident):
-        assert table in ('runs', 'tasks', 'content', 'publications')
-        row = self.db.execute('SELECT * FROM ' + table + ' WHERE id=?', (ident,)).fetchone()
+        row = self.db.execute(BY_ID[table], (ident,)).fetchone()
         if not row:
             raise ValueError('Unknown ' + table + ' ID')
         return dict(row)
