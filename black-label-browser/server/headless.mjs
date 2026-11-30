@@ -32,6 +32,30 @@ const states = new Map();
 const failure = message => { throw new Error(message); };
 const ownError = /^(STALE_ELEMENT|INVALID_|ISOLATED_|NO_|ELEMENT_|UNSUPPORTED_|FILE_|FOCUS_|CREDENTIAL_|SESSION_)/;
 
+// Engine messages can quote what was typed or the address, so they never leave. Only these fixed
+// phrases and Chromium's own network code do: enough to try something else instead of the same call.
+const CAUSES = [
+  [/intercepts pointer events/, 'another element covers it'],
+  [/element is not visible/, 'the element is hidden'],
+  [/element is not enabled/, 'the element is disabled'],
+  [/element is not editable|not an <input>|not a <select>|does not have a .?value/, 'the element does not take text or a choice'],
+  [/did not find some options/, 'that option is not in the list'],
+  [/element is not stable/, 'the element keeps moving'],
+  [/outside of the viewport/, 'the element is off screen'],
+  [/not attached to the DOM|element was detached|Element is not attached/, 'the element left the page'],
+  [/Download is starting/, 'that address is a download, not a page'],
+  [/Target (page|closed)|has been closed|[Cc]rashed/, 'the tab closed'],
+  [/Execution context was destroyed|because of a navigation|frame was detached|interrupted by another navigation/i, 'the page moved to another address'],
+  [/\bgoto: Timeout/, 'the page did not load in time'],
+  [/scheduled navigations to finish/, 'the click happened but the next page did not load in time'],
+];
+function engineCause(message) {
+  const network = /\bnet::(ERR_[A-Z_]{3,40})\b/.exec(message);
+  if (network) return `${network[1]}; `;
+  const found = CAUSES.find(([pattern]) => pattern.test(message));
+  return found ? `${found[1]}; ` : '';
+}
+
 function urlFor(value) {
   let url;
   try { url = new URL(value); } catch { failure('INVALID_URL: expected an HTTP(S) URL'); }
@@ -40,10 +64,21 @@ function urlFor(value) {
   return url.href;
 }
 
+// A page whose script never yields answers nothing, and most engine calls have no deadline of their own. One such
+// page used to hold the whole session: the read never returned and every later call was refused as still pending.
+const HUNG = Symbol('page not responding');
+async function within(promise, ms) {
+  let timer;
+  const deadline = new Promise(resolve => { timer = setTimeout(() => resolve(HUNG), ms); });
+  promise.catch(() => {}); // A late rejection belongs to a call already given up on.
+  try { return await Promise.race([promise, deadline]); } finally { clearTimeout(timer); }
+}
+const SNAPSHOT_BUDGET_MS = 20000;
+
 async function invalidate(state) {
   const handles = [...state.elements.values()].map(x => x.handle).filter(Boolean);
   state.elements.clear(); state.generation = ''; state.observed = 0;
-  await Promise.allSettled(handles.map(x => x.dispose()));
+  await within(Promise.allSettled(handles.map(x => x.dispose())), 2000);
 }
 
 function registerPage(state, page) {
@@ -195,7 +230,10 @@ function semanticMatch(row, q) {
 async function snapshot(state, browser, query = null) {
   const page = await selectedPage(state);
   await invalidate(state);
-  const readiness = state.dialog ? null : await waitForPageReadiness(page);
+  const started = Date.now();
+  const ready = state.dialog ? null : await within(waitForPageReadiness(page), 6000);
+  let unresponsive = ready === HUNG;
+  const readiness = unresponsive ? {document_state:'not responding',has_rendered_text:false,busy:true,placeholder:false} : ready;
   state.generation = randomUUID().slice(0, 8);
   state.observed = Date.now();
   const idFor = suffix => state.generation + ':' + suffix;
@@ -211,7 +249,8 @@ async function snapshot(state, browser, query = null) {
     if (candidate.isClosed()) continue;
     const element = idFor('window:' + id);
     state.elements.set(element, {page, targetPage: candidate, kind: 'window'});
-    windows.push({id: element, title: state.dialogs.has(candidate) ? '[dialog open]' : await candidate.title(), url: candidate.url()});
+    const label = state.dialogs.has(candidate) ? '[dialog open]' : await within(candidate.title().catch(() => ''), 1500);
+    windows.push({id: element, title: label === HUNG ? '[not responding]' : label, url: candidate.url()});
   }
   const addressId = idFor('address');
   state.elements.set(addressId, {page, kind: 'address'});
@@ -220,12 +259,20 @@ async function snapshot(state, browser, query = null) {
   const frames = page.frames();
   let matching = 0;
   for (const [frameIndex,frame] of frames.entries()) {
-    const handles = await frame.$$('a,button,input,textarea,select,option,[role],[contenteditable],h1,h2,h3,p,li,output,label,summary,td,th,dt,dd,legend');
+    const left = SNAPSHOT_BUDGET_MS - (Date.now() - started);
+    if (left <= 0) { unresponsive = true; break; }
+    const found = frame.$$('a,button,input,textarea,select,option,[role],[contenteditable],h1,h2,h3,p,li,output,label,summary,td,th,dt,dd,legend').catch(() => []);
+    const handles = await within(found, Math.min(left, unresponsive ? 1500 : 4000));
+    if (handles === HUNG) {
+      unresponsive = true;
+      found.then(late => Promise.allSettled(late.map(handle => handle.dispose())));
+      continue;
+    }
     let inspected;
     try {
       // Serialize the exact observed handles in one engine round trip. Indices
       // retain node identity even if DOM ordering changes during inspection.
-      inspected = await frame.evaluate(elements => elements.map(el => {
+      inspected = await within(frame.evaluate(elements => elements.map(el => {
           // Closed details can retain nonzero child rectangles. They are not actionable.
           for (let parent = el.parentElement; parent; parent = parent.parentElement) {
             if (parent.tagName === 'DETAILS' && !parent.open &&
@@ -252,9 +299,10 @@ async function snapshot(state, browser, query = null) {
             options:tag === 'select' ? [...el.options].map(x=>({label:x.label,value:x.value,selected:x.selected,disabled:x.disabled})) : undefined,
             anchor:{tag,type,id:el.id || '',name:el.getAttribute('name') || '',label:el.getAttribute('aria-label') || '',
               placeholder:el.getAttribute('placeholder') || '',formId:el.form?.id || '',formAction:el.form?.getAttribute('action') || ''}};
-      }), handles);
+      }), handles), 6000);
+      if (inspected === HUNG) { unresponsive = true; throw HUNG; }
     } catch {
-      await Promise.allSettled(handles.map(handle=>handle.dispose()));
+      await within(Promise.allSettled(handles.map(handle=>handle.dispose())), 1000);
       continue;
     }
     const discarded = [];
@@ -268,16 +316,19 @@ async function snapshot(state, browser, query = null) {
       state.elements.set(id, {handle, page, frame, anchor, kind: 'element'});
       rows.push({id, ...publicRow,frame_index:frameIndex});
     }
-    await Promise.allSettled(discarded.map(handle=>handle.dispose()));
+    await within(Promise.allSettled(discarded.map(handle=>handle.dispose())), 2000);
   }
   if (state.dialog) rows.push({id:idFor('dialog'),role:'AXDialog',title:state.dialog.type(),description:state.dialog.message().slice(0,1000)});
   if (state.chooser) rows.push({id:idFor('filechooser'),role:'AXFileChooser',title:'Choose a file in the agent browser'});
-  const renderedText = await page.locator('body').innerText({timeout:3000}).catch(()=> '');
-  const title = await page.title();
+  const body = await within(page.locator('body').innerText({timeout:3000}).catch(()=> ''), unresponsive ? 1500 : 4000);
+  const named = await within(page.title().catch(()=> ''), 1500);
+  if (body === HUNG || named === HUNG) unresponsive = true;
+  const renderedText = body === HUNG ? '' : body, title = named === HUNG ? '' : named;
   const access = accessDiagnostics(state.navigation.get(page), title, renderedText);
   return {browser,engine:browser === 'safari' ? 'webkit' : 'chromium',headless:true,
     desktop_untouched:true,url:page.url(),title,generation:state.generation,readiness,access,viewport:page.viewportSize(),frame_count:frames.length,
     text:renderedText.slice(0,20000),text_truncated:renderedText.length>20000,elements:rows,windows,tabs_limit:MAX_TABS,events:[...state.events],auth:authHints(rows,renderedText,access),matching_elements:matching,truncated:matching>rows.length-1,downloads:state.downloads,
+    ...(unresponsive && {unresponsive:true,next:'This page stopped answering, so this read is partial. Open another address or close this tab; do not repeat a mutation that was in flight.'}),
     captured_at:new Date().toISOString()};
 }
 
@@ -387,7 +438,10 @@ async function perform(input) {
         }
         state.addressFocused = false;
       } else if (action !== 'list') failure('INVALID_TAB_ACTION');
-      const tabs = await Promise.all([...state.pages].map(async ([p,id])=>({id,url:p.url(),title:state.dialogs.has(p) ? '[dialog open]' : await p.title(),selected:p === state.page})));
+      const tabs = await Promise.all([...state.pages].map(async ([p,id])=>{
+        const label = state.dialogs.has(p) ? '[dialog open]' : await within(p.title().catch(() => ''), 1500);
+        return {id,url:p.url(),title:label === HUNG ? '[not responding]' : label,selected:p === state.page};
+      }));
       return {tabs,limit:MAX_TABS,events:[...state.events],headless:true,desktop_untouched:true};
     } finally { if (action !== 'list') await invalidate(state); }
   }
@@ -465,7 +519,15 @@ async function perform(input) {
     } else if (command === 'open') {
       const target = urlFor(input.url);
       assertNavigationAllowed(state.cooldowns, target);
-      await page.goto(target, {waitUntil:'domcontentloaded'});
+      let destination = page;
+      // A tab that has stopped answering cannot be navigated either. The address opens in a fresh tab of the same
+      // session, and the dead tab is closed.
+      if (!state.dialog && page.url() !== 'about:blank' && await within(page.evaluate(() => true).catch(() => true), 2500) === HUNG) {
+        destination = await state.context.newPage();
+        state.page = destination;
+        await within(page.close().catch(() => {}), 3000);
+      }
+      await destination.goto(target, {waitUntil:'domcontentloaded'});
       state.addressFocused = false; state.chooser = null;
     } else if (command === 'focus_window') {
       const item = observed(state, input.element);
@@ -577,12 +639,14 @@ async function freezeIdlePages() {
     if (idle.busy) return;
     if (page.isClosed() || idle.frozen.has(page)) continue;
     try {
-      const cdp = await chrome.context.newCDPSession(page);
+      // Each step has a deadline, and the script is paused first: a page whose script never yields does not answer
+      // Animation calls, and one unanswered call used to hold every later idle step, the exit included, for hours.
+      const cdp = await within(chrome.context.newCDPSession(page), 2000);
+      if (cdp === HUNG) continue;
       idle.frozen.set(page, cdp);
-      await cdp.send('Animation.enable');
-      await cdp.send('Animation.setPlaybackRate', {playbackRate: 0});
-      await cdp.send('Debugger.enable');
-      await cdp.send('Debugger.pause');
+      for (const [method, params] of [['Debugger.enable'], ['Debugger.pause'], ['Animation.enable'], ['Animation.setPlaybackRate', {playbackRate: 0}]]) {
+        if (await within(cdp.send(method, params), 2000) === HUNG) break;
+      }
     } catch { /* A page that cannot be paused keeps running; thaw still resumes what was paused. */ }
   }
 }
@@ -597,7 +661,7 @@ async function thawPages() {
       await cdp.send('Animation.setPlaybackRate', {playbackRate: 1}).catch(() => {});
       await cdp.send('Animation.disable').catch(() => {});
     }
-    await cdp.detach();
+    await within(cdp.detach(), 2000);
   }));
 }
 
@@ -617,7 +681,8 @@ async function idleExit() {
 if (!handoff) setInterval(() => {
   if (idle.busy || idle.exiting) return;
   const quiet = Date.now() - idle.last;
-  if (IDLE_EXIT_MS && quiet >= IDLE_EXIT_MS) idle.task = idle.task.then(idleExit, idleExit);
+  // The exit never waits behind a freeze that may not finish: it has its own deadline and ends the worker either way.
+  if (IDLE_EXIT_MS && quiet >= IDLE_EXIT_MS) void idleExit();
   else if (IDLE_FREEZE_MS && quiet >= IDLE_FREEZE_MS) idle.task = idle.task.then(freezeIdlePages, freezeIdlePages);
 }, Math.max(1000, Math.min(15000, IDLE_FREEZE_MS || 15000, IDLE_EXIT_MS || 15000))).unref();
 
@@ -636,9 +701,10 @@ for await (const line of lines) {
   } catch (error) {
     // Engine call logs may include submitted secrets. Return only controlled errors.
     const message = String(error?.message || '');
+    const why = engineCause(message);
     const safe = ownError.test(message) ? message : error?.name === 'TimeoutError'
-      ? 'ISOLATED_ACTION_TIMEOUT: inspect a fresh snapshot; do not automatically repeat a mutation'
-      : 'ISOLATED_ACTION_FAILED: inspect a fresh snapshot; desktop fallback is disabled';
+      ? `ISOLATED_ACTION_TIMEOUT: ${why}inspect a fresh snapshot; do not automatically repeat a mutation`
+      : `ISOLATED_ACTION_FAILED: ${why}inspect a fresh snapshot; desktop fallback is disabled`;
     response = {ok:false,error:safe};
   }
   try { for (const state of states.values()) await saveExecutionState(state); }

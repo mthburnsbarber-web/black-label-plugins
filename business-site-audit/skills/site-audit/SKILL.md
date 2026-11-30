@@ -1,16 +1,18 @@
 ---
 name: business-site-audit
-description: Audit a business owner's public website for observed crawl, indexing, metadata, and discovery issues through the declared audit_business_site MCP tool. Return source-linked fixes or verify a repair.
+description: "Audits one public business web page through the audit_business_site MCP tool: crawling, indexing, metadata and discovery, with source-linked fixes. Use to audit a page or verify a repair; not for rankings, traffic or browser-rendered design."
 ---
 
 # Business site audit
 
-Call this plugin's declared MCP tool `audit_business_site` with the owner's public page URL. The tool runs on the published Business Site Audit MCP server. No local command, bundled script, sign-in, or API key is needed.
+Call this plugin's MCP tool `audit_business_site` with the owner's public page URL. It runs on the published server: no local command, sign-in or API key.
 
-Read the returned `status` before summarizing it. `inconclusive` means the page returned no HTTP response. `partial` means a supporting probe failed. `homepage_unavailable` means an HTTP response was observed but the page was not usable HTML. Do not turn an unknown probe into a claim that the site is missing a resource or is healthy.
+## Workflow
+1. **Read `status` first.** `inconclusive`: no HTTP response. `partial`: a supporting probe failed. `homepage_unavailable`: a response that is no usable HTML. An unknown probe is never reported as missing or healthy.
+2. **Give the first few `top_actions`, in order.** Each has an observed detail, a source URL and a fix. None means the checks found none: invent no score and no generic fix.
+3. **Repair when asked and the source is available.** Make the focused change within the authority already given, deploy if authorized, then call the tool again on the live URL and compare the finding.
 
-For an observed audit, give the owner the first few `top_actions` in priority order. Each action has an observed detail, a source URL, and a fix. When there are no priority issues, say the checks found none. Do not invent an SEO score or generic fixes.
-
-The audit covers one public page plus robots.txt and a sitemap. It does not establish rankings, traffic, conversions, or the appearance of a JavaScript-rendered page. `blocked_crawlers` evaluates robots.txt rules; it is not a live crawler test or proof that a search engine indexed the page.
-
-If the owner asks you to repair a site whose source is available, make the focused change within the authority already granted, deploy if authorized, then call `audit_business_site` again against the live URL and compare the observed finding. If the MCP tool is unavailable, report the connection problem and resume after the plugin's declared server is reachable; do not substitute a local script.
+## Limits
+- One public page plus robots.txt and a sitemap. Rankings, traffic, conversions and a script-rendered page's look are not established.
+- `blocked_crawlers` reads robots.txt rules. It is no live crawler test and no proof of indexing.
+- If the tool cannot be reached, report the connection and resume when it answers; do not replace it with a local script.

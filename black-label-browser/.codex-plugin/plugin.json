@@ -1,6 +1,6 @@
 {
   "name": "black-label-browser",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Hidden browser automation in separate headless Chromium and WebKit profiles, with its own virtual mouse and keyboard. Your screen, pointer and personal browser are never touched. Local MCP and skill.",
   "author": {
     "name": "Black Label"

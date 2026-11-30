@@ -28,6 +28,7 @@ plus ~/.blacklabel/isolated-browser/runtime.json.
 On the executor host this file runs as `launch.py --remote-shim`: it wraps server.py and adds the
 bl-remote/* file transfer methods on the same stdio stream.
 """
+
 import base64
 import datetime as dt
 import hashlib
@@ -46,8 +47,13 @@ SERVER_DIR = Path(__file__).resolve().parent
 SERVER = SERVER_DIR / 'server.py'
 REMOTE_BASE = '.blacklabel/remote-browser'
 CODE_SUFFIXES = ('.py', '.mjs', '.js', '.json')
-PASS_ENV = ('CODEX_THREAD_ID', 'BL_BROWSER_SESSION', 'BL_BROWSER_PRODUCT',
-            'BL_BROWSER_IDLE_FREEZE_SECONDS', 'BL_BROWSER_IDLE_EXIT_SECONDS')
+PASS_ENV = (
+    'CODEX_THREAD_ID',
+    'BL_BROWSER_SESSION',
+    'BL_BROWSER_PRODUCT',
+    'BL_BROWSER_IDLE_FREEZE_SECONDS',
+    'BL_BROWSER_IDLE_EXIT_SECONDS',
+)
 LOCAL_ONLY_TOOLS = ('browser_text_code', 'browser_session')
 MAX_TRANSFER = 100 * 1024 * 1024
 LOG = Path.home() / '.blacklabel/isolated-browser/launch.log'
@@ -71,7 +77,9 @@ def log(message):
         if LOG.exists() and LOG.stat().st_size > 1_000_000:
             os.replace(LOG, LOG.with_suffix('.log.1'))
         with LOG.open('a') as stream:
-            stream.write(dt.datetime.now().isoformat(timespec='seconds') + ' pid=' + str(os.getpid()) + ' ' + message + '\n')
+            stream.write(
+                dt.datetime.now().isoformat(timespec='seconds') + ' pid=' + str(os.getpid()) + ' ' + message + '\n'
+            )
     except OSError:
         pass
 
@@ -83,6 +91,71 @@ def run_local(reason):
 
 # ---------------------------------------------------------------- executor host side
 
+
+class Files:
+    """The file transfers of one session on the executor host. No path outside its own folders is read or removed."""
+
+    def __init__(self, home, base, work, server_pid):
+        self.home, self.base, self.work, self.server_pid = home, base, work, server_pid
+
+    def inside(self, path, root):
+        resolved = Path(path).resolve()
+        if resolved != root.resolve() and root.resolve() not in resolved.parents:
+            raise ValueError('REMOTE_PATH_DENIED')
+        return resolved
+
+    def new_folder(self, kind):
+        directory = self.work / (kind + uuid.uuid4().hex)
+        directory.mkdir(mode=0o700)
+        return directory
+
+    def handle(self, method, params):
+        kind, _, name = method.partition('/')
+        action = getattr(self, 'do_' + name, None) if kind == 'bl-remote' else None
+        if action is None:
+            raise ValueError('REMOTE_METHOD_UNKNOWN')
+        return action(params)
+
+    def do_tempdir(self, params):
+        return {'dir': str(self.new_folder('t-'))}
+
+    def do_take(self, params):
+        path = self.inside(params['path'], self.work)
+        data = path.read_bytes() if path.is_file() else None
+        shutil.rmtree(path.parent, ignore_errors=True)
+        if data is None:
+            raise ValueError('REMOTE_FILE_MISSING')
+        return {'data': base64.b64encode(data).decode()}
+
+    def do_clean(self, params):
+        directory = self.inside(params['dir'], self.work)
+        if directory != self.work.resolve():
+            shutil.rmtree(directory, ignore_errors=True)
+        return {}
+
+    def do_fetch(self, params):
+        path = self.inside(params['path'], self.home / '.blacklabel/isolated-browser')
+        if not path.is_file() or path.stat().st_size > MAX_TRANSFER:
+            raise ValueError('REMOTE_FILE_UNAVAILABLE')
+        return {'data': base64.b64encode(path.read_bytes()).decode()}
+
+    def do_put(self, params):
+        path = self.new_folder('u-') / (Path(str(params['name'])).name or 'upload')
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(base64.b64decode(params['data']))
+        return {'path': str(path)}
+
+    def do_info(self, params):
+        return {
+            'host': os.uname().nodename,
+            'home': str(self.home),
+            'pid': os.getpid(),
+            'server_pid': self.server_pid,
+            'webkit': (self.base / 'runtime/WEBKIT_READY').is_file(),
+        }
+
+
 def remote_shim():
     """Relay stdio to server.py; answer bl-remote/* file requests inside a private work directory."""
     home = Path.home()
@@ -90,8 +163,9 @@ def remote_shim():
     work = base / 'work' / (str(os.getpid()) + '-' + uuid.uuid4().hex[:8])
     work.mkdir(parents=True, mode=0o700)
     prune(base)
-    child = subprocess.Popen([sys.executable, '-B', str(SERVER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL)
+    child = subprocess.Popen(
+        [sys.executable, '-B', str(SERVER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    )
     out_lock = threading.Lock()
 
     def emit(data):
@@ -106,47 +180,7 @@ def remote_shim():
     relay = threading.Thread(target=pump, daemon=True)
     relay.start()
 
-    def inside(path, root):
-        resolved = Path(path).resolve()
-        if resolved != root.resolve() and root.resolve() not in resolved.parents:
-            raise ValueError('REMOTE_PATH_DENIED')
-        return resolved
-
-    def handle(method, params):
-        if method == 'bl-remote/tempdir':
-            directory = work / ('t-' + uuid.uuid4().hex)
-            directory.mkdir(mode=0o700)
-            return {'dir': str(directory)}
-        if method == 'bl-remote/take':
-            path = inside(params['path'], work)
-            data = path.read_bytes() if path.is_file() else None
-            shutil.rmtree(path.parent, ignore_errors=True)
-            if data is None:
-                raise ValueError('REMOTE_FILE_MISSING')
-            return {'data': base64.b64encode(data).decode()}
-        if method == 'bl-remote/clean':
-            directory = inside(params['dir'], work)
-            if directory != work.resolve():
-                shutil.rmtree(directory, ignore_errors=True)
-            return {}
-        if method == 'bl-remote/fetch':
-            path = inside(params['path'], home / '.blacklabel/isolated-browser')
-            if not path.is_file() or path.stat().st_size > MAX_TRANSFER:
-                raise ValueError('REMOTE_FILE_UNAVAILABLE')
-            return {'data': base64.b64encode(path.read_bytes()).decode()}
-        if method == 'bl-remote/put':
-            name = Path(str(params['name'])).name or 'upload'
-            directory = work / ('u-' + uuid.uuid4().hex)
-            directory.mkdir(mode=0o700)
-            path = directory / name
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, 'wb') as stream:
-                stream.write(base64.b64decode(params['data']))
-            return {'path': str(path)}
-        if method == 'bl-remote/info':
-            return {'host': os.uname().nodename, 'home': str(home), 'pid': os.getpid(), 'server_pid': child.pid,
-                    'webkit': (base / 'runtime/WEBKIT_READY').is_file()}
-        raise ValueError('REMOTE_METHOD_UNKNOWN')
+    files = Files(home, base, work, child.pid)
 
     try:
         for raw in sys.stdin.buffer:
@@ -156,11 +190,23 @@ def remote_shim():
                     message = json.loads(raw)
                 except ValueError:
                     message = None
-            if isinstance(message, dict) and str(message.get('method', '')).startswith('bl-remote/') and 'id' in message:
+            if (
+                isinstance(message, dict)
+                and str(message.get('method', '')).startswith('bl-remote/')
+                and 'id' in message
+            ):
                 try:
-                    reply = {'jsonrpc': '2.0', 'id': message['id'], 'result': handle(message['method'], message.get('params') or {})}
+                    reply = {
+                        'jsonrpc': '2.0',
+                        'id': message['id'],
+                        'result': files.handle(message['method'], message.get('params') or {}),
+                    }
                 except Exception as exc:  # Paths only; never file contents.
-                    reply = {'jsonrpc': '2.0', 'id': message['id'], 'error': {'code': -32000, 'message': str(exc)[:300]}}
+                    reply = {
+                        'jsonrpc': '2.0',
+                        'id': message['id'],
+                        'error': {'code': -32000, 'message': str(exc)[:300]},
+                    }
                 emit((json.dumps(reply) + '\n').encode())
                 continue
             try:
@@ -203,9 +249,13 @@ def prune(base):
 
 # ---------------------------------------------------------------- this Mac
 
+
 def code_files():
-    return sorted(path for path in SERVER_DIR.iterdir()
-                  if path.is_file() and path.suffix in CODE_SUFFIXES and not path.name.startswith('.'))
+    return sorted(
+        path
+        for path in SERVER_DIR.iterdir()
+        if path.is_file() and path.suffix in CODE_SUFFIXES and not path.name.startswith('.')
+    )
 
 
 def code_digest(files):
@@ -217,22 +267,43 @@ def code_digest(files):
 
 def ssh_argv(host, command, connect_timeout=3):
     ssh = os.environ.get('BL_BROWSER_REMOTE_SSH') or '/usr/bin/ssh'
-    return [ssh, '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=' + str(connect_timeout),
-            '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=3', host, command]
+    return [
+        ssh,
+        '-T',
+        '-o',
+        'BatchMode=yes',
+        '-o',
+        'ConnectTimeout=' + str(connect_timeout),
+        '-o',
+        'ServerAliveInterval=10',
+        '-o',
+        'ServerAliveCountMax=3',
+        host,
+        command,
+    ]
 
 
 def probe(host, digest):
     """One round trip: runtime present, code present, home directory. None when unusable."""
     code = REMOTE_BASE + '/plugin/' + digest
-    command = ('test -x ' + REMOTE_BASE + '/runtime/node/bin/node && test -f ' + REMOTE_BASE + '/runtime/READY'
-               ' && test -f .blacklabel/isolated-browser/runtime.json'
-               ' && echo BL_RUNTIME; if test -f ' + code + '/.complete; then touch ' + code + '/.complete; echo BL_CODE; fi;'
-               ' echo "BL_HOME=$HOME"')
+    command = (
+        'test -x ' + REMOTE_BASE + '/runtime/node/bin/node && test -f ' + REMOTE_BASE + '/runtime/READY'
+        ' && test -f .blacklabel/isolated-browser/runtime.json'
+        ' && echo BL_RUNTIME; if test -f ' + code + '/.complete; then touch ' + code + '/.complete; echo BL_CODE; fi;'
+        ' echo "BL_HOME=$HOME"'
+    )
     for attempt in (1, 2, 3):
         started = time.monotonic()
         try:
             # stdin must not be inherited: ssh would forward (consume) the host's first MCP request.
-            result = subprocess.run(ssh_argv(host, command), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
+            result = subprocess.run(
+                ssh_argv(host, command),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
         except (OSError, subprocess.TimeoutExpired):
             return None, 'probe timed out'
         if result.returncode == 0:
@@ -252,12 +323,17 @@ def probe(host, digest):
 def push_code(host, digest, files):
     """Copy this server tree to the host under its digest. Never replaces a tree another session runs."""
     code = REMOTE_BASE + '/plugin/' + digest
-    command = ('set -e; d=' + code + '; t="$d.tmp.$$"; rm -rf "$t"; mkdir -p "$t"; tar -C "$t" -xf -; '
-               'touch "$t/.complete"; if test -e "$d"; then rm -rf "$t"; else mv "$t" "$d"; fi')
-    archive = subprocess.run(['/usr/bin/tar', '-C', str(SERVER_DIR.parent), '-cf', '-']
-                             + ['server/' + path.name for path in files], stdin=subprocess.DEVNULL,
-                             capture_output=True, check=True).stdout
-    result = subprocess.run(ssh_argv(host, command, 5), input=archive, capture_output=True, timeout=60)
+    command = (
+        'set -e; d=' + code + '; t="$d.tmp.$$"; rm -rf "$t"; mkdir -p "$t"; tar -C "$t" -xf -; '
+        'touch "$t/.complete"; if test -e "$d"; then rm -rf "$t"; else mv "$t" "$d"; fi'
+    )
+    archive = subprocess.run(
+        ['/usr/bin/tar', '-C', str(SERVER_DIR.parent), '-cf', '-'] + ['server/' + path.name for path in files],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=True,
+    ).stdout
+    result = subprocess.run(ssh_argv(host, command, 5), input=archive, capture_output=True, timeout=60, check=False)
     return result.returncode == 0
 
 
@@ -270,8 +346,7 @@ class Backend:
 
     def __init__(self, name, argv, emit):
         self.name, self.emit = name, emit
-        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL)
+        self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.cond = threading.Condition()
         self.write_lock = threading.Lock()
         self.responses, self.dead, self.sequence = {}, False, 0
@@ -283,7 +358,11 @@ class Backend:
                 message = json.loads(raw)
             except ValueError:
                 continue
-            if isinstance(message, dict) and message.get('id') is not None and ('result' in message or 'error' in message):
+            if (
+                isinstance(message, dict)
+                and message.get('id') is not None
+                and ('result' in message or 'error' in message)
+            ):
                 with self.cond:
                     self.responses[message['id']] = message
                     self.cond.notify_all()
@@ -299,10 +378,10 @@ class Backend:
             try:
                 self.proc.stdin.write(data)
                 self.proc.stdin.flush()
-            except (BrokenPipeError, OSError, ValueError):
+            except (BrokenPipeError, OSError, ValueError) as exc:
                 with self.cond:
                     self.dead = True
-                raise BackendLost(self.name)
+                raise BackendLost(self.name) from exc
 
     def request(self, method, params):
         with self.cond:
@@ -394,7 +473,13 @@ class Relay:
             sys.stdout.buffer.flush()
 
     def start_remote(self):
-        command = 'cd && exec ' + self.env_prefix + '/usr/bin/python3 -B ' + shlex.quote(self.remote_launch) + ' --remote-shim'
+        command = (
+            'cd && exec '
+            + self.env_prefix
+            + '/usr/bin/python3 -B '
+            + shlex.quote(self.remote_launch)
+            + ' --remote-shim'
+        )
         self.remote = Backend('remote', ssh_argv(self.host, command, 5), self.emit)
 
     def local_backend(self):
@@ -440,11 +525,20 @@ class Relay:
                 response = self.forward(method, params)
                 response['id'] = ident
         except BackendLost:
-            response = {'jsonrpc': '2.0', 'id': ident, 'result': tool_error(
-                'ISOLATED_BROWSER_CLOSED: the browser host connection was lost; outcome unknown. '
-                'The session continues on this Mac: inspect a fresh snapshot before repeating any action.')}
+            response = {
+                'jsonrpc': '2.0',
+                'id': ident,
+                'result': tool_error(
+                    'ISOLATED_BROWSER_CLOSED: the browser host connection was lost; outcome unknown. '
+                    'The session continues on this Mac: inspect a fresh snapshot before repeating any action.'
+                ),
+            }
             if method != 'tools/call':
-                response = {'jsonrpc': '2.0', 'id': ident, 'error': {'code': -32603, 'message': 'browser host connection lost'}}
+                response = {
+                    'jsonrpc': '2.0',
+                    'id': ident,
+                    'error': {'code': -32603, 'message': 'browser host connection lost'},
+                }
         self.emit(response)
 
     def forward(self, method, params):
@@ -474,13 +568,21 @@ class Relay:
             if remote:
                 self.go_local('remote lost during ' + str(name))
             raise
-        if name == 'browser_session' and not remote and args.get('action') in ('reopen', 'named') and text_result(result):
+        if (
+            name == 'browser_session'
+            and not remote
+            and args.get('action') in ('reopen', 'named')
+            and text_result(result)
+        ):
             # The saved sign-in store lives on this Mac: the session continues here.
             self.go_local('session ' + str(args.get('action')))
         value = text_result(result)
         if value is not None and name == 'browser_status':
-            value = {**value, 'executor': 'remote' if remote else 'local',
-                     'executor_host': self.remote_info.get('host') if remote else os.uname().nodename}
+            value = {
+                **value,
+                'executor': 'remote' if remote else 'local',
+                'executor_host': self.remote_info.get('host') if remote else os.uname().nodename,
+            }
             result = with_text(result, value)
         if value is not None and remote and isinstance(value.get('downloads'), list):
             value = {**value, 'downloads': [self.download(item) for item in value['downloads']]}
@@ -509,8 +611,10 @@ class Relay:
         except FileExistsError:
             return tool_error('FILE_EXISTS: choose a new capture filename; existing files are preserved')
         except (OSError, ValueError) as exc:
-            return tool_error('ISOLATED_CAPTURE_TRANSFER_FAILED: the page was captured on the browser host but could not '
-                              'be saved at the requested path (' + type(exc).__name__ + '). Capture again.')
+            return tool_error(
+                'ISOLATED_CAPTURE_TRANSFER_FAILED: the page was captured on the browser host but could not '
+                'be saved at the requested path (' + type(exc).__name__ + '). Capture again.'
+            )
         return with_text(result, {**value, 'path': str(target)})
 
     def choose_file(self, args, params):
@@ -520,11 +624,14 @@ class Relay:
         if not os.path.isfile(source):
             return tool_error('FILE_NOT_FOUND: choose an existing regular file')
         if os.path.getsize(source) > MAX_TRANSFER:
-            return tool_error('FILE_TOO_LARGE: files over 100 MB are not sent to the browser host; '
-                              'run this session with BL_BROWSER_LOCAL=1 to attach it')
+            return tool_error(
+                'FILE_TOO_LARGE: files over 100 MB are not sent to the browser host; '
+                'run this session with BL_BROWSER_LOCAL=1 to attach it'
+            )
         data = Path(source).read_bytes()
-        uploaded = self.remote.call('bl-remote/put', {'name': os.path.basename(source),
-                                                      'data': base64.b64encode(data).decode()})['path']
+        uploaded = self.remote.call(
+            'bl-remote/put', {'name': os.path.basename(source), 'data': base64.b64encode(data).decode()}
+        )['path']
         return self.remote.request('tools/call', {**params, 'arguments': {**args, 'path': uploaded}})['result']
 
     def download(self, item):
@@ -549,7 +656,12 @@ class Relay:
         self.start_remote()
         try:
             self.remote_info = self.remote.call('bl-remote/info', {})
-            log('remote: host=' + str(self.remote_info.get('host')) + ' server_pid=' + str(self.remote_info.get('server_pid')))
+            log(
+                'remote: host='
+                + str(self.remote_info.get('host'))
+                + ' server_pid='
+                + str(self.remote_info.get('server_pid'))
+            )
         except (BackendLost, ValueError):
             self.go_local('remote shim did not start')
         for raw in sys.stdin.buffer:
@@ -560,7 +672,9 @@ class Relay:
             except ValueError:
                 message = None
             if not isinstance(message, dict):
-                self.emit({'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'Invalid JSON-RPC request'}})
+                self.emit(
+                    {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32700, 'message': 'Invalid JSON-RPC request'}}
+                )
                 continue
             self.handle(message)
         for backend in (self.remote, self.local):
