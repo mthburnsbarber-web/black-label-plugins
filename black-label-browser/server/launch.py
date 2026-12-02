@@ -265,6 +265,12 @@ def code_digest(files):
     return digest.hexdigest()[:20]
 
 
+# Browser sessions share their own SSH connection to the host. Each one holds a session open for as long as
+# its Claude session lives, and sshd admits only MaxSessions (default 10) per connection: on the user's
+# shared ControlPath a dozen browsers left every other `ssh <host>` refused and reconnecting slowly.
+BROWSER_CONTROL_PATH = "~/.ssh/cm-blbrowser-%C"
+
+
 def ssh_argv(host, command, connect_timeout=3):
     ssh = os.environ.get("BL_BROWSER_REMOTE_SSH") or "/usr/bin/ssh"
     return [
@@ -272,6 +278,12 @@ def ssh_argv(host, command, connect_timeout=3):
         "-T",
         "-o",
         "BatchMode=yes",
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        "ControlPath=" + BROWSER_CONTROL_PATH,
+        "-o",
+        "ControlPersist=600",
         "-o",
         "ConnectTimeout=" + str(connect_timeout),
         "-o",

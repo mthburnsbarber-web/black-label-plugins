@@ -19,10 +19,14 @@ FAKE_SSH = textwrap.dedent('''\
     #!{python}
     import os, sys
     home = os.environ['FAKE_REMOTE_HOME']
+    if os.environ.get('FAKE_SSH_LOG'):
+        import json
+        with open(os.environ['FAKE_SSH_LOG'], 'a') as log:
+            log.write(json.dumps(sys.argv[1:]) + '\\n')
     if os.environ.get('FAKE_REMOTE_DOWN'):
         sys.exit(255)
     env = {{**os.environ, 'HOME': home}}
-    for name in ('FAKE_REMOTE_HOME', 'BL_BROWSER_REMOTE_HOST', 'BL_BROWSER_REMOTE_SSH'):
+    for name in ('FAKE_REMOTE_HOME', 'FAKE_SSH_LOG', 'BL_BROWSER_REMOTE_HOST', 'BL_BROWSER_REMOTE_SSH'):
         env.pop(name, None)
     if 'BL_HOME' in sys.argv[-1]:
         # Like a real ssh client, the probe forwards whatever stdin it was given.
@@ -101,6 +105,26 @@ class LaunchTests(unittest.TestCase):
         self.assertIn('remote: executor', self.log())
         # Work directories are removed when the connection ends.
         self.assertEqual(list((self.remote_home / '.blacklabel/remote-browser/work').iterdir()), [])
+
+    def test_browser_ssh_uses_its_own_shared_connection(self):
+        # A browser session holds an SSH session open for its whole life. On the user's own ControlPath a
+        # dozen of them exhausted sshd's MaxSessions and every other `ssh <host>` was refused and reconnected.
+        log = Path(self.temp.name) / 'ssh-argv.log'
+        session = Session({**self.env, 'FAKE_SSH_LOG': str(log)})
+        try:
+            session.request('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}})
+            session.request('tools/list')
+        finally:
+            session.close()
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertGreaterEqual(len(calls), 2)  # The probe, then the long-lived shim (plus the copy).
+        self.assertTrue(any('--remote-shim' in call[-1] for call in calls))
+        for call in calls:
+            options = [call[i + 1] for i, word in enumerate(call[:-1]) if word == '-o']
+            self.assertIn('ControlMaster=auto', options)
+            self.assertIn('ControlPath=~/.ssh/cm-blbrowser-%C', options)
+            self.assertIn('BatchMode=yes', options)
+            self.assertEqual(call[-2], 'executor')
 
     def test_unreachable_executor_runs_the_local_server(self):
         session = Session({**self.env, 'FAKE_REMOTE_DOWN': '1'})
