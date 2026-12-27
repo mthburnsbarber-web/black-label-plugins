@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { runAudit } from '../lib/audit.mjs';
 import { createPublicFetch } from './public-fetch.mjs';
 
-export const VERSION = '1.1.2';
+export const VERSION = '1.1.3';
 
 const findingSchema = z.object({
   id: z.string(),
